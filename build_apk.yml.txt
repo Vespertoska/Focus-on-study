@@ -1,0 +1,1006 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+          cache: true
+
+      - name: Create Flutter Project & Write All Source Files
+        run: |
+          flutter create . --project-name zhicuo_mindlock --org com.zhicuo --platforms android
+          mkdir -p lib android/app/src/main/kotlin/com/zhicuo/zhicuo_mindlock
+
+          cat << '__EOF_PUBSPEC__' > pubspec.yaml
+          name: zhicuo_mindlock
+          description: AI Mistake Book, FSRS Spaced Repetition, Public Note, and Mindful App Lock.
+          publish_to: 'none'
+          version: 1.0.0+1
+
+          environment:
+            sdk: '>=3.2.0 <4.0.0'
+
+          dependencies:
+            flutter:
+              sdk: flutter
+            http: ^1.2.2
+            shared_preferences: ^2.3.2
+            image_picker: ^1.1.2
+
+          dev_dependencies:
+            flutter_test:
+              sdk: flutter
+            flutter_lints: ^4.0.0
+
+          flutter:
+            uses-material-design: true
+          __EOF_PUBSPEC__
+
+          cat << '__EOF_MANIFEST__' > android/app/src/main/AndroidManifest.xml
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              xmlns:tools="http://schemas.android.com/tools">
+
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS" tools:ignore="ProtectedPermissions" />
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" tools:ignore="QueryAllPackagesPermission" />
+
+              <application
+                  android:label="智错 MindLock"
+                  android:name="${applicationName}"
+                  android:icon="@mipmap/ic_launcher">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:launchMode="singleTop"
+                      android:taskAffinity=""
+                      android:theme="@style/LaunchTheme"
+                      android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode"
+                      android:hardwareAccelerated="true"
+                      android:windowSoftInputMode="adjustResize">
+                      <meta-data
+                          android:name="io.flutter.embedding.android.NormalTheme"
+                          android:resource="@style/NormalTheme" />
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".LockMonitorService"
+                      android:enabled="true"
+                      android:exported="false"
+                      android:foregroundServiceType="specialUse" />
+
+                  <meta-data
+                      android:name="flutterEmbedding"
+                      android:value="2" />
+              </application>
+          </manifest>
+          __EOF_MANIFEST__
+
+          cat << '__EOF_MAIN_KT__' > android/app/src/main/kotlin/com/zhicuo/zhicuo_mindlock/MainActivity.kt
+          package com.zhicuo.zhicuo_mindlock
+
+          import android.app.AppOpsManager
+          import android.content.Context
+          import android.content.Intent
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Process
+          import android.provider.Settings
+          import io.flutter.embedding.android.FlutterActivity
+          import io.flutter.embedding.engine.FlutterEngine
+          import io.flutter.plugin.common.MethodChannel
+
+          class MainActivity : FlutterActivity() {
+              private val channelName = "com.zhicuo.mindlock/lock"
+
+              override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+                  super.configureFlutterEngine(flutterEngine)
+                  MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channelName).setMethodCallHandler { call, result ->
+                      when (call.method) {
+                          "checkPermissions" -> {
+                              val hasUsage = hasUsageStatsPermission()
+                              val hasOverlay = Settings.canDrawOverlays(this)
+                              result.success(mapOf("usage" to hasUsage, "overlay" to hasOverlay))
+                          }
+                          "requestUsagePermission" -> {
+                              startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
+                              result.success(true)
+                          }
+                          "requestOverlayPermission" -> {
+                              val intent = Intent(
+                                  Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                  Uri.parse("package:$packageName")
+                              )
+                              startActivity(intent)
+                              result.success(true)
+                          }
+                          "startLockService" -> {
+                              val packages = call.argument<List<String>>("packages") ?: emptyList()
+                              val unlockMins = call.argument<Int>("unlockMins") ?: 15
+                              val intent = Intent(this, LockMonitorService::class.java).apply {
+                                  putStringArrayListExtra("packages", ArrayList(packages))
+                                  putExtra("unlockMins", unlockMins)
+                              }
+                              if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                  startForegroundService(intent)
+                              } else {
+                                  startService(intent)
+                              }
+                              result.success(true)
+                          }
+                          "stopLockService" -> {
+                              stopService(Intent(this, LockMonitorService::class.java))
+                              result.success(true)
+                          }
+                          "grantTempUnlock" -> {
+                              val mins = call.argument<Int>("mins") ?: 15
+                              LockMonitorService.tempUnlockUntilMs = System.currentTimeMillis() + mins * 60_000L
+                              result.success(true)
+                          }
+                          else -> result.notImplemented()
+                      }
+                  }
+              }
+
+              private fun hasUsageStatsPermission(): Boolean {
+                  val appOps = getSystemService(Context.APP_OPS_SERVICE) as AppOpsManager
+                  val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                      appOps.unsafeCheckOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), packageName)
+                  } else {
+                      @Suppress("DEPRECATION")
+                      appOps.checkOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), packageName)
+                  }
+                  return mode == AppOpsManager.MODE_ALLOWED
+              }
+          }
+          __EOF_MAIN_KT__
+
+          cat << '__EOF_LOCK_KT__' > android/app/src/main/kotlin/com/zhicuo/zhicuo_mindlock/LockMonitorService.kt
+          package com.zhicuo.zhicuo_mindlock
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.Service
+          import android.app.usage.UsageEvents
+          import android.app.usage.UsageStatsManager
+          import android.content.Context
+          import android.content.Intent
+          import android.os.Build
+          import android.os.Handler
+          import android.os.IBinder
+          import android.os.Looper
+          import android.provider.Settings
+
+          class LockMonitorService : Service() {
+              companion object {
+                  @Volatile
+                  var tempUnlockUntilMs: Long = 0L
+              }
+
+              private val handler = Handler(Looper.getMainLooper())
+              private var blockedPackages: Set<String> = emptySet()
+              private val checkIntervalMs = 1500L
+
+              private val monitorRunnable = object : Runnable {
+                  override fun run() {
+                      checkForegroundApp()
+                      handler.postDelayed(this, checkIntervalMs)
+                  }
+              }
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  val list = intent?.getStringArrayListExtra("packages") ?: arrayListOf()
+                  blockedPackages = list.toSet()
+                  createNotificationChannel()
+                  val notification = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      Notification.Builder(this, "mindlock_channel")
+                          .setContentTitle("智错 MindLock 守护中")
+                          .setContentText("已监控 ${blockedPackages.size} 个分心应用，答题即可解锁")
+                          .setSmallIcon(android.R.drawable.ic_lock_idle_lock)
+                          .build()
+                  } else {
+                      @Suppress("DEPRECATION")
+                      Notification.Builder(this)
+                          .setContentTitle("智错 MindLock 守护中")
+                          .setContentText("已监控分心应用")
+                          .setSmallIcon(android.R.drawable.ic_lock_idle_lock)
+                          .build()
+                  }
+                  startForeground(1001, notification)
+                  handler.removeCallbacks(monitorRunnable)
+                  handler.post(monitorRunnable)
+                  return START_STICKY
+              }
+
+              private fun checkForegroundApp() {
+                  if (System.currentTimeMillis() < tempUnlockUntilMs) return
+                  if (!Settings.canDrawOverlays(this)) return
+
+                  val usm = getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
+                  val end = System.currentTimeMillis()
+                  val start = end - 4000L
+                  val events = usm.queryEvents(start, end)
+                  var lastPkg: String? = null
+                  val event = UsageEvents.Event()
+                  while (events.hasNextEvent()) {
+                      events.getNextEvent(event)
+                      if (event.eventType == UsageEvents.Event.ACTIVITY_RESUMED) {
+                          lastPkg = event.packageName
+                      }
+                  }
+
+                  if (lastPkg != null && blockedPackages.contains(lastPkg) && lastPkg != packageName) {
+                      val launchIntent = Intent(this, MainActivity::class.java).apply {
+                          addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                          putExtra("trigger_unlock_quiz", true)
+                      }
+                      startActivity(launchIntent)
+                  }
+              }
+
+              private fun createNotificationChannel() {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      val channel = NotificationChannel(
+                          "mindlock_channel",
+                          "MindLock 锁机守护",
+                          NotificationManager.IMPORTANCE_LOW
+                      )
+                      val manager = getSystemService(NotificationManager::class.java)
+                      manager.createNotificationChannel(channel)
+                  }
+              }
+
+              override fun onDestroy() {
+                  handler.removeCallbacks(monitorRunnable)
+                  super.onDestroy()
+              }
+
+              override fun onBind(intent: Intent?): IBinder? = null
+          }
+          __EOF_LOCK_KT__
+
+          cat << '__EOF_MAIN_DART__' > lib/main.dart
+          import 'dart:async';
+          import 'dart:convert';
+          import 'dart:io';
+          import 'package:flutter/material.dart';
+          import 'package:flutter/services.dart';
+          import 'package:http/http.dart' as http;
+          import 'package:image_picker/image_picker.dart';
+          import 'package:shared_preferences/shared_preferences.dart';
+
+          void main() {
+            runApp(const MindLockApp());
+          }
+
+          class MindLockApp extends StatelessWidget {
+            const MindLockApp({super.key});
+
+            @override
+            Widget build(BuildContext context) {
+              return MaterialApp(
+                title: '智错 MindLock',
+                debugShowCheckedModeBanner: false,
+                theme: ThemeData(
+                  colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xFF4F46E5)),
+                  useMaterial3: true,
+                ),
+                home: const HomeShell(),
+              );
+            }
+          }
+
+          class MistakeCard {
+            String id;
+            String subject;
+            String knowledgePoint;
+            String errorType;
+            String question;
+            String hint;
+            String analysis;
+            String? imagePath;
+            double stability;
+            int dueAtMs;
+            String quizQuestion;
+            List<String> quizOptions;
+            int quizAnswerIdx;
+
+            MistakeCard({
+              required this.id,
+              required this.subject,
+              required this.knowledgePoint,
+              required this.errorType,
+              required this.question,
+              required this.hint,
+              required this.analysis,
+              this.imagePath,
+              this.stability = 1.0,
+              required this.dueAtMs,
+              required this.quizQuestion,
+              required this.quizOptions,
+              this.quizAnswerIdx = 0,
+            });
+
+            Map<String, dynamic> toJson() => {
+                  'id': id,
+                  'subject': subject,
+                  'knowledgePoint': knowledgePoint,
+                  'errorType': errorType,
+                  'question': question,
+                  'hint': hint,
+                  'analysis': analysis,
+                  'imagePath': imagePath,
+                  'stability': stability,
+                  'dueAtMs': dueAtMs,
+                  'quizQuestion': quizQuestion,
+                  'quizOptions': quizOptions,
+                  'quizAnswerIdx': quizAnswerIdx,
+                };
+
+            factory MistakeCard.fromJson(Map<String, dynamic> j) => MistakeCard(
+                  id: j['id'] ?? '',
+                  subject: j['subject'] ?? '数学',
+                  knowledgePoint: j['knowledgePoint'] ?? '',
+                  errorType: j['errorType'] ?? '概念不清',
+                  question: j['question'] ?? '',
+                  hint: j['hint'] ?? '',
+                  analysis: j['analysis'] ?? '',
+                  imagePath: j['imagePath'],
+                  stability: (j['stability'] ?? 1.0).toDouble(),
+                  dueAtMs: j['dueAtMs'] ?? DateTime.now().millisecondsSinceEpoch,
+                  quizQuestion: j['quizQuestion'] ?? '',
+                  quizOptions: List<String>.from(j['quizOptions'] ?? ['A', 'B', 'C']),
+                  quizAnswerIdx: j['quizAnswerIdx'] ?? 0,
+                );
+          }
+
+          class HomeShell extends StatefulWidget {
+            const HomeShell({super.key});
+
+            @override
+            State<HomeShell> createState() => _HomeShellState();
+          }
+
+          class _HomeShellState extends State<HomeShell> {
+            static const _lockChannel = MethodChannel('com.zhicuo.mindlock/lock');
+
+            int _tabIndex = 0;
+            List<MistakeCard> _mistakes = [];
+            String _publicNote = '# 公共 Note（高频弱点备忘）\n- 数学：闭区间最值记得比较端点\n- 物理：连接体先整体后隔离';
+            String _examSub = '数学';
+            final Map<String, List<String>> _examLogs = {
+              '数学': ['2025 真题 Q12：导数单调性与参数讨论'],
+              '物理': ['2025 真题 Q4：斜面滑块动能定理'],
+              '化学': ['2025 真题：勒夏特列原理平衡移动'],
+            };
+            final _examLogCtrl = TextEditingController();
+            String _apiKey = '';
+            bool _sprintMode = false;
+            int _customFocusMins = 25;
+            int _unlockRewardMins = 15;
+            int _remainingSecs = 25 * 60;
+            Timer? _timer;
+            bool _lockServiceRunning = false;
+            bool _hasUsagePerm = false;
+            bool _hasOverlayPerm = false;
+
+            final List<Map<String, dynamic>> _controlledApps = [
+              {'name': '哔哩哔哩', 'pkg': 'tv.danmaku.bili', 'enabled': true},
+              {'name': '抖音', 'pkg': 'com.ss.android.ugc.aweme', 'enabled': true},
+              {'name': 'Instagram', 'pkg': 'com.instagram.android', 'enabled': false},
+              {'name': 'YouTube', 'pkg': 'com.google.android.youtube', 'enabled': false},
+            ];
+
+            final _qCtrl = TextEditingController();
+            final _noteCtrl = TextEditingController();
+            final _keyCtrl = TextEditingController();
+            String _selectedSubject = '数学';
+            String _selectedErrType = '概念不清';
+            String? _pickedImagePath;
+
+            @override
+            void initState() {
+              super.initState();
+              _loadData();
+              _checkAndroidPerms();
+            }
+
+            Future<void> _checkAndroidPerms() async {
+              try {
+                final res = await _lockChannel.invokeMethod('checkPermissions');
+                if (res is Map) {
+                  setState(() {
+                    _hasUsagePerm = res['usage'] == true;
+                    _hasOverlayPerm = res['overlay'] == true;
+                  });
+                }
+              } catch (_) {}
+            }
+
+            Future<void> _loadData() async {
+              final prefs = await SharedPreferences.getInstance();
+              final raw = prefs.getString('mistakes_json');
+              _publicNote = prefs.getString('public_note') ?? _publicNote;
+              _apiKey = prefs.getString('gemini_key') ?? '';
+              _noteCtrl.text = _publicNote;
+              _keyCtrl.text = _apiKey;
+
+              if (raw != null) {
+                final list = jsonDecode(raw) as List;
+                _mistakes = list.map((e) => MistakeCard.fromJson(e)).toList();
+              } else {
+                final now = DateTime.now().millisecondsSinceEpoch;
+                _mistakes = [
+                  MistakeCard(
+                    id: 'm1',
+                    subject: '数学',
+                    knowledgePoint: '导数与闭区间最值',
+                    errorType: '审题漏条件',
+                    question: '求函数 f(x) = x³ - 3x 在闭区间 [-2, 2] 上的最大值和最小值。',
+                    hint: '求驻点 x=±1 后，务必比较区间端点 f(-2) 与 f(2)。',
+                    analysis: '驻点 f(1)=-2, f(-1)=2；端点 f(-2)=-2, f(2)=2；故最大 2，最小 -2。',
+                    dueAtMs: now - 3600000,
+                    quizQuestion: '闭区间求连续函数最值时，除驻点外还必须比较？',
+                    quizOptions: ['A. 二阶导数', 'B. 区间端点函数值', 'C. f(0)'],
+                    quizAnswerIdx: 1,
+                  ),
+                  MistakeCard(
+                    id: 'm2',
+                    subject: '物理',
+                    knowledgePoint: '牛顿第二定律连接体',
+                    errorType: '概念不清',
+                    question: '2kg 的 A 与 3kg 的 B 用轻绳相连置于光滑水平面，10N 拉 B，求绳张力 T。',
+                    hint: '先整体求加速度 a，再隔离 A 求 T。',
+                    analysis: 'a = 10/(2+3) = 2 m/s²；T = 2×2 = 4N。',
+                    dueAtMs: now - 1800000,
+                    quizQuestion: '连接体求内力张力时最稳妥的步骤是？',
+                    quizOptions: ['A. 先整体求 a 再隔离', 'B. 直接取外力一半', 'C. 只看大质量物体'],
+                    quizAnswerIdx: 0,
+                  ),
+                ];
+              }
+              if (mounted) setState(() {});
+            }
+
+            Future<void> _saveData() async {
+              final prefs = await SharedPreferences.getInstance();
+              await prefs.setString('mistakes_json', jsonEncode(_mistakes.map((e) => e.toJson()).toList()));
+              await prefs.setString('public_note', _publicNote);
+              await prefs.setString('gemini_key', _apiKey);
+            }
+
+            void _rateCard(MistakeCard card, int grade) {
+              final mult = _sprintMode ? 0.5 : 1.0;
+              double nextDays = 1;
+              if (grade == 1) {
+                card.stability = (card.stability * 0.6).clamp(0.5, 60.0);
+                card.dueAtMs = DateTime.now().millisecondsSinceEpoch + 10 * 60 * 1000;
+              } else {
+                final factor = grade == 2 ? 1.2 : (grade == 3 ? 2.2 : 3.5);
+                nextDays = (card.stability * factor * mult).clamp(1.0, 90.0);
+                card.stability = card.stability * factor;
+                card.dueAtMs = DateTime.now().millisecondsSinceEpoch + (nextDays * 86400 * 1000).round();
+              }
+              _saveData();
+              setState(() {});
+            }
+
+            Future<void> _addMistakeWithAI() async {
+              final qText = _qCtrl.text.trim();
+              if (qText.isEmpty && _pickedImagePath == null) return;
+
+              String kp = '$_selectedSubject核心考点';
+              String hint = '先圈出题干条件，再列核心公式。';
+              String analysis = '对照标准答案得分点逐项核对。';
+              String finalQ = qText.isEmpty ? '（拍照错题，请结合图片重做）' : qText;
+
+              if (_apiKey.isNotEmpty) {
+                try {
+                  final parts = <Map<String, dynamic>>[
+                    {
+                      'text': '结合公共Note：$_publicNote\n分析以下$_selectedSubject错题($_selectedErrType)，返回JSON：{"kp":"考点","q":"整理题干","hint":"提示","analysis":"得分点解析"}。题目：$qText'
+                    }
+                  ];
+                  if (_pickedImagePath != null) {
+                    final bytes = await File(_pickedImagePath!).readAsBytes();
+                    parts.add({'inline_data': {'mime_type': 'image/jpeg', 'data': base64Encode(bytes)}});
+                  }
+                  final resp = await http.post(
+                    Uri.parse('https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$_apiKey'),
+                    headers: {'Content-Type': 'application/json'},
+                    body: jsonEncode({
+                      'contents': [{'parts': parts}],
+                      'generationConfig': {'responseMimeType': 'application/json'}
+                    }),
+                  );
+                  if (resp.statusCode == 200) {
+                    final data = jsonDecode(resp.body);
+                    final text = data['candidates'][0]['content']['parts'][0]['text'];
+                    final parsed = jsonDecode(text);
+                    kp = parsed['kp'] ?? kp;
+                    finalQ = parsed['q'] ?? finalQ;
+                    hint = parsed['hint'] ?? hint;
+                    analysis = parsed['analysis'] ?? analysis;
+                  }
+                } catch (_) {}
+              }
+
+              _mistakes.insert(
+                0,
+                MistakeCard(
+                  id: 'm_${DateTime.now().millisecondsSinceEpoch}',
+                  subject: _selectedSubject,
+                  knowledgePoint: kp,
+                  errorType: _selectedErrType,
+                  question: finalQ,
+                  hint: hint,
+                  analysis: analysis,
+                  imagePath: _pickedImagePath,
+                  dueAtMs: DateTime.now().millisecondsSinceEpoch - 1000,
+                  quizQuestion: '复习「$kp」时应优先检查？',
+                  quizOptions: ['A. 题干限制条件与得分步', 'B. 直接背选项', 'C. 跳过推导'],
+                ),
+              );
+              _qCtrl.clear();
+              _pickedImagePath = null;
+              await _saveData();
+              setState(() => _tabIndex = 0);
+            }
+
+            void _openCommuteFlashcards() {
+              final deck = [..._mistakes]..sort((a, b) => a.dueAtMs.compareTo(b.dueAtMs));
+              if (deck.isEmpty) return;
+              int idx = 0;
+              bool flipped = false;
+
+              showModalBottomSheet(
+                context: context,
+                isScrollControlled: true,
+                backgroundColor: const Color(0xFF0F172A),
+                builder: (ctx) => StatefulBuilder(
+                  builder: (ctx, setModalState) {
+                    if (idx >= deck.length) {
+                      return SizedBox(
+                        height: 320,
+                        child: Center(
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              const Text('本轮通勤闪卡已刷完！', style: TextStyle(color: Colors.white, fontSize: 18, fontWeight: FontWeight.bold)),
+                              const SizedBox(height: 16),
+                              FilledButton(onPressed: () => Navigator.pop(ctx), child: const Text('返回')),
+                            ],
+                          ),
+                        ),
+                      );
+                    }
+                    final card = deck[idx];
+                    return SafeArea(
+                      child: Padding(
+                        padding: const EdgeInsets.all(20),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Row(
+                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                              children: [
+                                Text('通勤闪卡 ${idx + 1}/${deck.length}', style: const TextStyle(color: Colors.lightBlueAccent, fontWeight: FontWeight.bold)),
+                                IconButton(onPressed: () => Navigator.pop(ctx), icon: const Icon(Icons.close, color: Colors.white70)),
+                              ],
+                            ),
+                            GestureDetector(
+                              onTap: () => setModalState(() => flipped = !flipped),
+                              child: Container(
+                                width: double.infinity,
+                                constraints: const BoxConstraints(minHeight: 240),
+                                padding: const EdgeInsets.all(20),
+                                decoration: BoxDecoration(
+                                  color: const Color(0xFF1E293B),
+                                  borderRadius: BorderRadius.circular(20),
+                                ),
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text('${card.subject} · ${card.knowledgePoint}', style: const TextStyle(color: Colors.indigoAccent, fontWeight: FontWeight.bold)),
+                                    const SizedBox(height: 12),
+                                    if (!flipped)
+                                      Text(card.question, style: const TextStyle(color: Colors.white, fontSize: 16, height: 1.5))
+                                    else ...[
+                                      Text('提示：${card.hint}', style: const TextStyle(color: Colors.amberAccent, fontSize: 13)),
+                                      const SizedBox(height: 10),
+                                      Text('解析：${card.analysis}', style: const TextStyle(color: Colors.greenAccent, fontSize: 14)),
+                                    ],
+                                    const SizedBox(height: 16),
+                                    Text(flipped ? '轻点翻回正面' : '轻点卡片翻面看解析', style: const TextStyle(color: Colors.white38, fontSize: 12)),
+                                  ],
+                                ),
+                              ),
+                            ),
+                            const SizedBox(height: 16),
+                            Row(
+                              children: [
+                                Expanded(
+                                  child: OutlinedButton(
+                                    onPressed: () {
+                                      _rateCard(card, 1);
+                                      setModalState(() { idx++; flipped = false; });
+                                    },
+                                    child: const Text('忘了', style: TextStyle(color: Colors.redAccent)),
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: OutlinedButton(
+                                    onPressed: () {
+                                      _rateCard(card, 2);
+                                      setModalState(() { idx++; flipped = false; });
+                                    },
+                                    child: const Text('模糊', style: TextStyle(color: Colors.amberAccent)),
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: FilledButton(
+                                    onPressed: () {
+                                      _rateCard(card, 4);
+                                      setModalState(() { idx++; flipped = false; });
+                                    },
+                                    child: const Text('稳了'),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ],
+                        ),
+                      ),
+                    );
+                  },
+                ),
+              );
+            }
+
+            Future<void> _toggleNativeLockService() async {
+              final pkgs = _controlledApps.where((a) => a['enabled'] == true).map((a) => a['pkg'] as String).toList();
+              if (_lockServiceRunning) {
+                await _lockChannel.invokeMethod('stopLockService');
+                setState(() => _lockServiceRunning = false);
+              } else {
+                await _lockChannel.invokeMethod('startLockService', {'packages': pkgs, 'unlockMins': _unlockRewardMins});
+                setState(() => _lockServiceRunning = true);
+              }
+            }
+
+            @override
+            Widget build(BuildContext context) {
+              final now = DateTime.now().millisecondsSinceEpoch;
+              final dueCount = _mistakes.where((m) => m.dueAtMs <= now).length;
+
+              return Scaffold(
+                appBar: AppBar(
+                  title: const Text('智错 MindLock', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18)),
+                  actions: [
+                    TextButton.icon(
+                      onPressed: () => setState(() => _tabIndex = 4),
+                      icon: const Icon(Icons.note_alt_outlined, size: 18),
+                      label: const Text('公共Note'),
+                    ),
+                  ],
+                ),
+                body: IndexedStack(
+                  index: _tabIndex,
+                  children: [
+                    // Tab 0: 复习 + 通勤闪卡
+                    ListView(
+                      padding: const EdgeInsets.all(16),
+                      children: [
+                        Container(
+                          padding: const EdgeInsets.all(16),
+                          decoration: BoxDecoration(
+                            gradient: const LinearGradient(colors: [Color(0xFF4F46E5), Color(0xFF7C3AED)]),
+                            borderRadius: BorderRadius.circular(18),
+                          ),
+                          child: Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            children: [
+                              Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  const Text('今日待清零错题', style: TextStyle(color: Colors.white70, fontSize: 12)),
+                                  Text('$dueCount 题到期', style: const TextStyle(color: Colors.white, fontSize: 26, fontWeight: FontWeight.bold)),
+                                ],
+                              ),
+                              FilledButton.tonal(
+                                onPressed: _openCommuteFlashcards,
+                                child: const Text('通勤闪卡'),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(height: 14),
+                        ..._mistakes.map((m) => Card(
+                              margin: const EdgeInsets.only(bottom: 10),
+                              child: ListTile(
+                                title: Text('${m.subject} · ${m.knowledgePoint}', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14)),
+                                subtitle: Text(m.question, maxLines: 2, overflow: TextOverflow.ellipsis),
+                                trailing: Text(m.dueAtMs <= now ? '已到期' : '已排期', style: TextStyle(color: m.dueAtMs <= now ? Colors.red : Colors.green, fontSize: 12)),
+                                onTap: _openCommuteFlashcards,
+                              ),
+                            )),
+                      ],
+                    ),
+
+                    // Tab 1: 拍照错题本
+                    GridView.builder(
+                      padding: const EdgeInsets.all(16),
+                      gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(crossAxisCount: 2, crossAxisSpacing: 10, mainAxisSpacing: 10),
+                      itemCount: _mistakes.where((m) => m.imagePath != null).length,
+                      itemBuilder: (_, i) {
+                        final item = _mistakes.where((m) => m.imagePath != null).toList()[i];
+                        return Card(
+                          clipBehavior: Clip.antiAlias,
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              Expanded(child: Image.file(File(item.imagePath!), fit: BoxFit.cover)),
+                              Padding(
+                                padding: const EdgeInsets.all(8),
+                                child: Text('${item.subject} · ${item.knowledgePoint}', maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
+                              ),
+                            ],
+                          ),
+                        );
+                      },
+                    ),
+
+                    // Tab 2: 录错题
+                    ListView(
+                      padding: const EdgeInsets.all(16),
+                      children: [
+                        ElevatedButton.icon(
+                          onPressed: () async {
+                            final picker = ImagePicker();
+                            final file = await picker.pickImage(source: ImageSource.camera);
+                            if (file != null) setState(() => _pickedImagePath = file.path);
+                          },
+                          icon: const Icon(Icons.camera_alt),
+                          label: Text(_pickedImagePath == null ? '拍照录入错题' : '已拍摄照片（点击重拍）'),
+                        ),
+                        const SizedBox(height: 12),
+                        DropdownButtonFormField<String>(
+                          value: _selectedSubject,
+                          items: ['数学', '物理', '化学', '生物', '中文', '英文'].map((s) => DropdownMenuItem(value: s, child: Text(s))).toList(),
+                          onChanged: (v) => setState(() => _selectedSubject = v ?? '数学'),
+                          decoration: const InputDecoration(labelText: '学科', border: OutlineInputBorder()),
+                        ),
+                        const SizedBox(height: 12),
+                        TextField(
+                          controller: _qCtrl,
+                          maxLines: 4,
+                          decoration: const InputDecoration(labelText: '题目内容 / Past Paper 文本', border: OutlineInputBorder()),
+                        ),
+                        const SizedBox(height: 12),
+                        FilledButton(onPressed: _addMistakeWithAI, child: const Text('AI 诊断并加入 FSRS 排期')),
+                      ],
+                    ),
+
+                    // Tab 3: 原生 Mindful 锁机 & 时间控制台
+                    ListView(
+                      padding: const EdgeInsets.all(16),
+                      children: [
+                        Card(
+                          color: const Color(0xFF0F172A),
+                          child: Padding(
+                            padding: const EdgeInsets.all(16),
+                            child: Column(
+                              children: [
+                                Text('${(_remainingSecs ~/ 60).toString().padLeft(2, '0')}:${(_remainingSecs % 60).toString().padLeft(2, '0')}',
+                                    style: const TextStyle(color: Colors.white, fontSize: 36, fontWeight: FontWeight.bold)),
+                                const SizedBox(height: 8),
+                                Row(
+                                  mainAxisAlignment: MainAxisAlignment.center,
+                                  children: [
+                                    FilledButton(
+                                      onPressed: () {
+                                        if (_timer != null) {
+                                          _timer?.cancel();
+                                          _timer = null;
+                                        } else {
+                                          _timer = Timer.periodic(const Duration(seconds: 1), (_) {
+                                            if (_remainingSecs > 0) setState(() => _remainingSecs--);
+                                          });
+                                        }
+                                        setState(() {});
+                                      },
+                                      child: Text(_timer == null ? '开始专注' : '暂停'),
+                                    ),
+                                    const SizedBox(width: 10),
+                                    OutlinedButton(
+                                      onPressed: () {
+                                        _timer?.cancel();
+                                        _timer = null;
+                                        setState(() => _remainingSecs = _customFocusMins * 60);
+                                      },
+                                      child: const Text('重置', style: TextStyle(color: Colors.white)),
+                                    ),
+                                  ],
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 12),
+                        Text('自定义专注时长：$_customFocusMins 分钟'),
+                        Slider(
+                          value: _customFocusMins.toDouble(),
+                          min: 5,
+                          max: 120,
+                          divisions: 23,
+                          onChanged: (v) => setState(() {
+                            _customFocusMins = v.round();
+                            _remainingSecs = _customFocusMins * 60;
+                          }),
+                        ),
+                        Text('答对解锁奖励时长：$_unlockRewardMins 分钟'),
+                        Slider(
+                          value: _unlockRewardMins.toDouble(),
+                          min: 5,
+                          max: 60,
+                          divisions: 11,
+                          onChanged: (v) => setState(() => _unlockRewardMins = v.round()),
+                        ),
+                        const Divider(),
+                        ListTile(
+                          title: const Text('使用情况访问权限 (UsageStats)'),
+                          trailing: Text(_hasUsagePerm ? '已授权' : '去授权', style: TextStyle(color: _hasUsagePerm ? Colors.green : Colors.red)),
+                          onTap: () => _lockChannel.invokeMethod('requestUsagePermission'),
+                        ),
+                        ListTile(
+                          title: const Text('悬浮窗拦截权限 (Overlay)'),
+                          trailing: Text(_hasOverlayPerm ? '已授权' : '去授权', style: TextStyle(color: _hasOverlayPerm ? Colors.green : Colors.red)),
+                          onTap: () => _lockChannel.invokeMethod('requestOverlayPermission'),
+                        ),
+                        FilledButton.icon(
+                          onPressed: _toggleNativeLockService,
+                          icon: Icon(_lockServiceRunning ? Icons.lock_open : Icons.lock),
+                          label: Text(_lockServiceRunning ? '停止原生锁机守护' : '开启原生锁机守护'),
+                        ),
+                      ],
+                    ),
+
+                    // Tab 4: 考情分析 + 公共 Note & Gemini Key
+                    ListView(
+                      padding: const EdgeInsets.all(16),
+                      children: [
+                        const Text('考情分析栏（分科跟踪最新题目与提升方向）', style: TextStyle(fontWeight: FontWeight.bold)),
+                        const SizedBox(height: 8),
+                        Wrap(
+                          spacing: 6,
+                          children: ['数学', '物理', '化学', '生物', '中文', '英文'].map((sub) => ChoiceChip(
+                            label: Text(sub),
+                            selected: _examSub == sub,
+                            onSelected: (_) => setState(() => _examSub = sub),
+                          )).toList(),
+                        ),
+                        const SizedBox(height: 8),
+                        Card(
+                          color: const Color(0xFFECFDF5),
+                          child: Padding(
+                            padding: const EdgeInsets.all(12),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text('$_examSub · 提升方向与最新题目', style: const TextStyle(fontWeight: FontWeight.bold, color: Color(0xFF065F46))),
+                                const SizedBox(height: 4),
+                                Text('当前错题数：${_mistakes.where((m) => m.subject == _examSub).length} 题；建议优先清零到期错题并针对最新真题做变式巩固。', style: const TextStyle(fontSize: 12)),
+                                const SizedBox(height: 6),
+                                ...(_examLogs[_examSub] ?? []).map((log) => Text('• $log', style: const TextStyle(fontSize: 12))),
+                              ],
+                            ),
+                          ),
+                        ),
+                        Row(
+                          children: [
+                            Expanded(child: TextField(controller: _examLogCtrl, decoration: const InputDecoration(hintText: '记录最新考情/真题...', isDense: true, border: OutlineInputBorder()))),
+                            const SizedBox(width: 8),
+                            FilledButton(
+                              onPressed: () {
+                                final t = _examLogCtrl.text.trim();
+                                if (t.isEmpty) return;
+                                setState(() {
+                                  _examLogs.putIfAbsent(_examSub, () => []).insert(0, t);
+                                  _examLogCtrl.clear();
+                                });
+                              },
+                              child: const Text('记录'),
+                            ),
+                          ],
+                        ),
+                        const Divider(height: 28),
+                        const Text('公共 Note（防爆上下文 · 随时查看编辑）', style: TextStyle(fontWeight: FontWeight.bold)),
+                        const SizedBox(height: 8),
+                        TextField(controller: _noteCtrl, maxLines: 8, decoration: const InputDecoration(border: OutlineInputBorder())),
+                        const SizedBox(height: 8),
+                        FilledButton(
+                          onPressed: () {
+                            _publicNote = _noteCtrl.text;
+                            _saveData();
+                            ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('公共 Note 已保存')));
+                          },
+                          child: const Text('保存公共 Note'),
+                        ),
+                        const Divider(height: 28),
+                        SwitchListTile(
+                          title: const Text('考前冲刺加权（间隔减半）'),
+                          value: _sprintMode,
+                          onChanged: (v) => setState(() => _sprintMode = v),
+                        ),
+                        TextField(
+                          controller: _keyCtrl,
+                          obscureText: true,
+                          decoration: const InputDecoration(labelText: 'Gemini API Key', border: OutlineInputBorder()),
+                        ),
+                        const SizedBox(height: 8),
+                        OutlinedButton(
+                          onPressed: () {
+                            _apiKey = _keyCtrl.text.trim();
+                            _saveData();
+                            ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('API Key 已保存')));
+                          },
+                          child: const Text('保存 API Key'),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+                bottomNavigationBar: NavigationBar(
+                  selectedIndex: _tabIndex,
+                  onDestinationSelected: (i) => setState(() => _tabIndex = i),
+                  destinations: const [
+                    NavigationDestination(icon: Icon(Icons.book), label: '复习'),
+                    NavigationDestination(icon: Icon(Icons.photo_library), label: '拍照本'),
+                    NavigationDestination(icon: Icon(Icons.add_circle_outline), label: '录错题'),
+                    NavigationDestination(icon: Icon(Icons.lock_outline), label: '锁机'),
+                    NavigationDestination(icon: Icon(Icons.note_alt_outlined), label: 'Note'),
+                  ],
+                ),
+              );
+            }
+          }
+          __EOF_MAIN_DART__
+
+          sed -i 's/minSdk = flutter.minSdkVersion/minSdk = 24/g' android/app/build.gradle* || true
+
+      - name: Install Dependencies
+        run: flutter pub get
+
+      - name: Build Release APK
+        run: flutter build apk --release
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zhicuo-mindlock-apk
+          path: build/app/outputs/flutter-apk/app-release.apk
